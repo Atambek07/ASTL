@@ -3,7 +3,11 @@
 **Динамическое управление фазами светофорного объекта по метрике
 Person-Throughput (PT) — «люди/час», а не машины.**
 
-Подробное техописание аппаратной части — `docs/Умный_светофор_техническая_документация_v1.0.md`.
+Техническое описание и руководство пользователя — `USER_GUIDE.md`.
+Схема подключения — `HARDWARE_WIRING.md`.
+
+> **Полная инструкция по Raspberry Pi 4 Model B** (что купить, как соединить,
+> как залить, как показать): **[RASPBERRY_PI_4_DEPLOY.md](RASPBERRY_PI_4_DEPLOY.md)**.
 
 ## Что в пакете
 
@@ -11,22 +15,33 @@ Person-Throughput (PT) — «люди/час», а не машины.**
 smart-traffic-light/
 ├── config.yaml                   # настройки (модель, видео, тайминги, пины GPIO)
 ├── detector.py                   # CV: TFLite + OpenCV (NCHW/NHWC, letterbox, NMS)
-├── decision_engine.py            # FSM: метрика PT + переключение фаз
+├── decision_engine.py            # адаптивный FSM: PT, gap-out, max-green, fairness, EV
 ├── gpio_controller.py            # реле: pigpio → RPi.GPIO → MOCK
 ├── pipeline.py                   # поток обработки кадров (для веб-интерфейса)
 ├── webapp.py                     # веб-интерфейс (Flask): видео, схема, настройки
 ├── webapp_log.py                 # буфер журнала событий для веб-интерфейса
 ├── templates/index.html          # страница веб-интерфейса
 ├── main.py                       # главный цикл (консольное окно OpenCV)
-├── requirements.txt              # для Raspberry Pi
+├── requirements.txt              # базовые зависимости (RPi и ноутбук)
 ├── requirements-laptop.txt       # для ноутбука (отладка)
 ├── HARDWARE_WIRING.md            # схема подключения реле/светодиодов
-├── USER_GUIDE.md                 # полное руководство (запуск RPi + ноутбук)
-└── scripts/get_yolov8n_tflite.py # загрузка/конвертация модели
+├── RASPBERRY_PI_4_DEPLOY.md      # ПОЛНАЯ инструкция по Raspberry Pi 4
+├── USER_GUIDE.md                 # руководство пользователя
+├── deploy/smart-traffic-light.service  # автозапуск systemd
+├── tests/test_system.py          # автотесты (координаты, фазы A/B, FSM)
+└── scripts/
+    ├── get_yolov8n_tflite.py     # загрузка/конвертация модели
+    ├── install_raspberry_pi.sh   # установка «одной командой»
+    ├── selftest.py               # самопроверка без камеры и GPIO
+    ├── make_synthetic_video.py   # генерация тестового видео
+    └── sample_frames.py          # нарезка кадров
 ```
 
-> **Уже в комплекте:** модель `models/yolov8n_int8.tflite` и тестовое видео
-> `test_video.mp4` — можно запускать сразу.
+> **Уже в комплекте:** модель `models/yolov8n_int8.tflite`. Тестовое видео
+> `test_video.mp4` большое и в Git не хранится — скопируйте его отдельно.
+> Для проверки конвейера без реального видео можно сгенерировать
+> `python scripts/make_synthetic_video.py` и включить `detector_mode: mock`
+> (синтетические объекты COCO-модель может не распознать).
 
 ---
 
@@ -51,29 +66,46 @@ GPIO автоматически уйдёт в MOCK-эмуляцию. Выход 
 ### Вариант Б — Raspberry Pi (с реле и светодиодами)
 
 ```bash
-# 1) базовая система
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y python3-pip python3-venv python3-opencv libatlas-base-dev \
-                   pigpio python3-pigpio
-sudo systemctl enable --now pigpiod
+# 1) проект
+cd ~ && git clone https://github.com/Atambek07/ASTL.git
+cd ASTL/smart-traffic-light
 
-# 2) проект
-cd ~ && git clone <repo> smart-traffic-light && cd smart-traffic-light
+# 2) установка одной командой (apt + venv + TFLite + selftest)
+chmod +x scripts/install_raspberry_pi.sh
+./scripts/install_raspberry_pi.sh
 
-# 3) зависимости
-python3 -m venv .venv && source .venv/bin/activate
-pip install --upgrade pip
-pip install tflite-runtime PyYAML numpy      # (или: pip install -r requirements.txt)
+# 3) тест без камеры
+source .venv/bin/activate
+python scripts/selftest.py
+python scripts/selftest.py --gpio      # если собрано железо
 
-# 4) тест на видео
-python main.py --config config.yaml
-
-# 5) боевой режим — в config.yaml: mode: live, camera_source: 0
-python main.py --config config.yaml
+# 4) боевой режим — в config.yaml: mode: live, camera_source: 0
+python webapp.py --config config.yaml --host 0.0.0.0 --port 5000
+# открыть: http://<IP-Pi>:5000
 ```
 
-Схема подключения — в `HARDWARE_WIRING.md`. Полные пошаговые инструкции
-для обеих платформ — в `USER_GUIDE.md`.
+Схема подключения — в `HARDWARE_WIRING.md`. Полная пошаговая инструкция
+по сборке, заливке, автозапуску и демонстрации — в
+**[RASPBERRY_PI_4_DEPLOY.md](RASPBERRY_PI_4_DEPLOY.md)**.
+
+---
+
+## Почему фазы A/B теперь работают правильно
+
+В первой версии было две ошибки:
+
+1. **Координаты TFLite.** YOLOv8n отдаёт рамки, нормированные в `0..1`,
+   а код считал их пикселями `0..640`. Все объекты «схлопывались» в левый
+   верхний угол и попадали в фазу A — фаза B никогда не получала спрос.
+   Теперь формат определяется автоматически (`detector.postprocess_yolov8`).
+2. **Таймер FSM.** `state_since_ms` стартовал с `0`, поэтому на первом же
+   кадре `min_green` был «уже отработан». Теперь таймеры стартуют с первого
+   кадра, а решение принимается по сглаженному PT с учётом gap-out,
+   max-green, fairness и приоритета спецтранспорта.
+
+Дополнительно добавлены «мёртвая зона» у границы фаз, горизонтальная
+ориентация границы, EMA-сглаживание спроса, причина решения (`reason`) в API
+и веб-интерфейсе, автотесты и скрипт самопроверки.
 
 ---
 
@@ -93,7 +125,8 @@ python main.py --config config.yaml
 
 - Формат: **TFLite** (`.tflite`), вход **640×640**.
 - Поддерживаются NCHW `[1,3,640,640]` и NHWC `[1,640,640,3]`,
-  float32 и uint8. Код определяет формат автоматически.
+  float32, int8 и uint8. Код определяет формат входа и нормированные/
+  пиксельные координаты выхода автоматически.
 - Скачивание готовой модели:
   ```bash
   python scripts/get_yolov8n_tflite.py
@@ -101,10 +134,11 @@ python main.py --config config.yaml
   python scripts/get_yolov8n_tflite.py --weights yolov8n.pt --calib-video sample.mp4
   ```
 - Нет модели — включится **MockDetector** (синтетические объекты, демо без ИИ).
+  Принудительно: `detector_mode: mock` в `config.yaml`.
 
 ---
 
-## Веб-интерфейс (редиска в браузере)
+## Веб-интерфейс (браузер)
 
 Основной способ работы — **веб-интерфейс** (`webapp.py`). Он показывает видео
 с камеры, схему перекрёстка и позволяет настраивать систему вживую.
@@ -129,8 +163,9 @@ python webapp.py --config config.yaml --port 5000
 Калибровку можно проводить прямо на «живой» картинке без перезапуска.
 
 HTTP API: `GET /api/state` (состояние FSM), `GET/POST /api/settings`
-(граница/поворот), `GET /api/log` (журнал событий), `POST /api/stream`
-(переключение на интернет-стрим).
+(граница/ось/поворот/рамки), `GET /api/log` (журнал событий),
+`POST /api/reset` (сброс FSM), `GET/POST /api/stream`
+(переключение на интернет-стрим и обратно).
 
 ## Лицензия/статус
 MVP v1.0 для стендовой отладки. Боевое внедрение — только после согласования

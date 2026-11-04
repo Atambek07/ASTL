@@ -46,14 +46,22 @@ def index():
 @app.route("/video_feed")
 def video_feed():
     def generate():
+        import time
         while True:
-            if PIPELINE is not None and PIPELINE.state.last_jpeg is not None:
-                jpeg = PIPELINE.state.last_jpeg
+            jpeg = None
+            if PIPELINE is not None:
+                # читаем под блокировкой: поток обработки может заменить кадр
+                with PIPELINE.state.lock:
+                    jpeg = PIPELINE.state.last_jpeg
+            if jpeg:
                 yield (b"--frame\r\n"
                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n")
-            import time
             time.sleep(0.03)
-    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    return Response(
+        generate(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 # ------------------------------------------------------------------ API
@@ -105,6 +113,15 @@ def api_stream_get():
     return jsonify({"url": ""})
 
 
+@app.route("/api/reset", methods=["POST"])
+def api_reset():
+    """Сбросить FSM в начальное состояние (кнопка «Сброс» на демо)."""
+    if PIPELINE is not None:
+        PIPELINE.request_reset()
+        return jsonify({"ok": True})
+    return jsonify({"ok": False})
+
+
 # ------------------------------------------------------------------ main
 def load_config(path: str) -> dict:
     import yaml
@@ -127,13 +144,26 @@ def build_components(config: dict):
 
     source = VideoSource(config)
 
-    # детектор с fallback
+    # детектор с fallback (уважаем detector_mode и allow_mock_fallback)
+    mode = str(config.get("detector_mode", "auto")).lower()
     detector = None
-    try:
-        detector = TFLiteDetector(config)
-    except Exception as exc:
-        logging.getLogger("webapp").warning("TFLite недоступен (%s) — запускаю демо-детектор", exc)
+    if mode == "mock":
+        logging.getLogger("webapp").warning(
+            "detector_mode=mock — запускаю синтетический детектор"
+        )
         detector = MockDetector(config)
+    else:
+        try:
+            detector = TFLiteDetector(config)
+        except Exception as exc:
+            if not config.get("allow_mock_fallback", True):
+                raise RuntimeError(
+                    f"TFLite недоступен ({exc}), а allow_mock_fallback=false"
+                ) from exc
+            logging.getLogger("webapp").warning(
+                "TFLite недоступен (%s) — запускаю демо-детектор", exc
+            )
+            detector = MockDetector(config)
 
     fsm = TrafficFSM(config)
     gpio = RelayController(config)
@@ -164,7 +194,9 @@ def main():
     log_file = CONFIG.get("logging", {}).get("file", "./logs/app.log")
     if log_file:
         try:
-            os.makedirs(os.path.dirname(log_file), exist_ok=True)
+            log_dir = os.path.dirname(log_file)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
             handlers.append(
                 logging.handlers.RotatingFileHandler(
                     log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"

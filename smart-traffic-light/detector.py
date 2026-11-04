@@ -115,12 +115,20 @@ def nms(boxes, scores, iou_threshold=0.45):
     return keep
 
 
-def postprocess_yolov8(pred, conf_thres=0.35, iou_thres=0.45):
+def postprocess_yolov8(pred, conf_thres=0.35, iou_thres=0.45, img_size=640):
     """Разбор выхода YOLOv8 (TFLite).
 
     Выход модели: (1, 84, N) или (1, N, 84); 84 = 4 координаты + 80 классов COCO.
-    Координаты ожидаются в пикселях входа модели (box-space после letterbox).
-    Возвращает (boxes_xyxy, scores, class_indices).
+
+    ВАЖНО: TFLite-экспорт YOLOv8 обычно отдаёт координаты, НОРМИРОВАННЫЕ
+    в 0..1, а не в пикселях 0..640. Старый код этого не учитывал — все рамки
+    «схлопывались» в левый верхний угол, поэтому вся детекция попадала в
+    фазу A, а фаза B никогда не получала спрос. Теперь формат определяется
+    автоматически: если максимум координат <= 2.0 — считаем нормированным
+    и умножаем на размер входа модели.
+
+    Возвращает (boxes_xyxy, scores, class_indices) в пикселях входа модели
+    (box-space после letterbox).
     """
     if pred.ndim == 3:
         pred = pred[0]
@@ -130,6 +138,19 @@ def postprocess_yolov8(pred, conf_thres=0.35, iou_thres=0.45):
     cy = pred[1]
     bw = pred[2]
     bh = pred[3]
+
+    # --- автоопределение системы координат выхода модели ---
+    # Нормированный выход (0..1) встречается у большинства TFLite-экспортов
+    # Ultralytics. Пиксельный выход (0..640) — у части конвертаций.
+    coord_arrays = (cx, cy, bw, bh)
+    max_coord = max((float(np.max(np.abs(a))) if a.size else 0.0)
+                    for a in coord_arrays)
+    if max_coord <= 2.0:
+        cx = cx * img_size
+        cy = cy * img_size
+        bw = bw * img_size
+        bh = bh * img_size
+
     class_scores = pred[4:]                    # (80, N)
     class_ids = class_scores.argmax(axis=0)
     conf = class_scores.max(axis=0)
@@ -163,21 +184,52 @@ class DetectionBatch:
         """Счётчик объектов по классам во всём кадре."""
         return Counter(self.class_ids)
 
-    def get_phase_counters(self, split_fraction=0.5):
-        """Разделяет скопления на фазу A (лево) и фазу B (право).
+    def get_phase_counters(self, split_fraction=0.5, axis="vertical",
+                           deadband=0.0):
+        """Разделяет объекты на фазу A и фазу B по границе кадра.
 
-        Упрощение для стендового MVP: вертикальная граница делит кадр
-        на две зоны подходов. В боевой конфигурации каждая камера
-        соответствует своему подходу (данные приходят раздельно).
+        Для стендового MVP одна камера условно делится на два «подхода»:
+
+        * ``axis="vertical"``   — граница вертикальная: A = левая половина,
+          B = правая половина (значение по умолчанию);
+        * ``axis="horizontal"`` — граница горизонтальная: A = верхняя,
+          B = нижняя (удобно, если камера смотрит вдоль дороги).
+
+        ``deadband`` — «мёртвая зона» вокруг границы в долях размера кадра
+        (например 0.01 = 1%). Объект, центр которого попал в эту зону,
+        не засчитывается ни одной фазе. Это убирает дребезг, когда машина
+        едет ровно по разделительной линии и на каждом кадре «прыгает»
+        из A в B и обратно.
+
         Возвращает (counter_a, counter_b) — Counter по доменным классам.
         """
         h, w = self.frame_shape
-        mid_x = int(w * split_fraction)
+        axis = (axis or "vertical").lower()
+        frac = max(0.0, min(1.0, float(split_fraction)))
+        band = max(0.0, float(deadband or 0.0))
+
+        if axis == "horizontal":
+            split = h * frac
+            band_px = h * band
+            coord_index = (1, 3)      # (y1, y2)
+            limit = h
+        else:
+            split = w * frac
+            band_px = w * band
+            coord_index = (0, 2)      # (x1, x2)
+            limit = w
+
         counter_a = Counter()
         counter_b = Counter()
         for box, cls in zip(self.boxes, self.class_ids):
-            center_x = (box[0] + box[2]) / 2.0
-            if center_x <= mid_x:
+            center = (float(box[coord_index[0]]) + float(box[coord_index[1]])) / 2.0
+            # за пределами кадра (после letterbox/clip) — игнорируем
+            if center < 0 or center > limit:
+                continue
+            delta = center - split
+            if abs(delta) <= band_px:
+                continue              # мёртвая зона у границы фаз
+            if delta < 0:
                 counter_a[cls] += 1
             else:
                 counter_b[cls] += 1
@@ -197,9 +249,13 @@ class TFLiteDetector:
         self.output_details = None
         self._nchw = False          # True, если вход модели вида [1,3,H,W]
         self._input_as_float = False  # True, если вход float32 (нужна /255)
+        self._input_dtype = np.float32
+        self._input_quant = (0.0, 0)
+        self._output_dtype = np.float32
+        self._output_quant = (0.0, 0)
         self._load_model()
         logger.info(
-            "TFLite-дететкор готов (вход %dx%d, layout=%s, dtype=%s)",
+            "TFLite-детектор готов (вход %dx%d, layout=%s, dtype=%s)",
             self.size, self.size,
             "NCHW" if self._nchw else "NHWC",
             self.input_details[0]["dtype"],
@@ -217,13 +273,18 @@ class TFLiteDetector:
             logger.info("Используется tflite-runtime")
         except ImportError:
             try:
-                from tensorflow import lite as tflite
-                logger.info("Используется tensorflow.lite")
-            except ImportError as exc:
-                raise ImportError(
-                    "TensorFlow Lite не установлен. Выполните: "
-                    "pip install tflite-runtime"
-                ) from exc
+                # Новый пакет LiteRT (замена tflite-runtime в 2025+)
+                import ai_edge_litert.interpreter as tflite
+                logger.info("Используется ai-edge-litert")
+            except ImportError:
+                try:
+                    from tensorflow import lite as tflite
+                    logger.info("Используется tensorflow.lite")
+                except ImportError as exc:
+                    raise ImportError(
+                        "TensorFlow Lite не установлен. Выполните: "
+                        "pip install tflite-runtime  (или ai-edge-litert)"
+                    ) from exc
 
         try:
             self.interpreter = tflite.Interpreter(model_path=path, num_threads=4)
@@ -237,24 +298,54 @@ class TFLiteDetector:
             raise RuntimeError("Модель не содержит входов/выходов (невалидный .tflite)")
 
         # --- определение формата входа: [1,3,H,W] (NCHW) или [1,H,W,3] (NHWC)
-        in_shape = tuple(self.input_details[0]["shape"])
+        in_detail = self.input_details[0]
+        in_shape = tuple(in_detail["shape"])
         logger.info("Размер входа модели: %s (dtype=%s)", in_shape,
-                    self.input_details[0]["dtype"])
+                    in_detail["dtype"])
         self._nchw = False
         self._input_as_float = False
         if len(in_shape) == 4:
-            self._nchw = in_shape[1] == 3
-            self.size = int(in_shape[-1])  # квадратный вход
-        self._input_as_float = self.input_details[0]["dtype"] == np.float32
+            self._nchw = int(in_shape[1]) == 3
+            # Для NCHW размер — последняя ось, для NHWC — вторая
+            self.size = int(in_shape[-1] if self._nchw else in_shape[1])
+
+        self._input_dtype = in_detail["dtype"]
+        self._input_quant = tuple(in_detail.get("quantization", (0.0, 0)))
+        self._input_as_float = self._input_dtype == np.float32
+
+        out_detail = self.output_details[0]
+        self._output_dtype = out_detail["dtype"]
+        self._output_quant = tuple(out_detail.get("quantization", (0.0, 0)))
+        logger.info("Выход модели: shape=%s dtype=%s quant=%s",
+                    tuple(out_detail["shape"]), self._output_dtype,
+                    self._output_quant)
 
     def _prepare_tensor(self, img):
         """Letterbox-кадр -> тензор с нужным порядком каналов и нормализацией."""
         data = np.transpose(img, (2, 0, 1)) if self._nchw else img
         if self._input_as_float:
             data = data.astype(np.float32) / 255.0
+        elif self._input_dtype in (np.int8, np.uint8):
+            # Полностью целочисленная (int8/uint8) модель: применяем
+            # параметры квантования входа, иначе точность «плывёт».
+            scale, zero = self._input_quant
+            if scale:
+                data = data.astype(np.float32) / 255.0 / scale + zero
+            lo = np.iinfo(self._input_dtype).min
+            hi = np.iinfo(self._input_dtype).max
+            data = np.clip(np.round(data), lo, hi).astype(self._input_dtype)
         else:
-            data = data.astype(np.uint8)
+            data = data.astype(self._input_dtype)
         return data[None, ...]  # [1,3,H,W] или [1,H,W,3]
+
+    def _dequantize_output(self, raw):
+        """Приводит выход модели к float32 (поддержка int8/uint8 моделей)."""
+        raw = np.asarray(raw)
+        if raw.dtype in (np.int8, np.uint8):
+            scale, zero = self._output_quant
+            if scale:
+                return (raw.astype(np.float32) - float(zero)) * float(scale)
+        return raw.astype(np.float32, copy=False)
 
     def infer(self, frame):
         """Инференс по кадру -> DetectionBatch в координатах исходного кадра."""
@@ -271,9 +362,13 @@ class TFLiteDetector:
         self.interpreter.set_tensor(self.input_details[0]["index"], input_data)
         self.interpreter.invoke()
         raw = self.interpreter.get_tensor(self.output_details[0]["index"])
+        raw = self._dequantize_output(raw)
 
         # 4) постпроцессинг: NMS + перевод координат в исходный кадр
-        boxes, scores, ids = postprocess_yolov8(raw, self.conf_thres, self.iou_thres)
+        #    img_size нужен, если модель отдала нормированные координаты 0..1
+        boxes, scores, ids = postprocess_yolov8(
+            raw, self.conf_thres, self.iou_thres, img_size=self.size
+        )
         if boxes.size:
             boxes = boxes - np.array([pad_l, pad_t, pad_l, pad_t], dtype=np.float32)
             boxes = boxes / ratio
@@ -363,21 +458,71 @@ class VideoSource:
         self._t0 = time.monotonic()
         self._src = config.get("video_path", "") if self.mode != "live" \
             else config.get("camera_source", 0)
-        self.cap = cv2.VideoCapture(self._src)
+        self._pipeline = config.get("camera_pipeline", "") if self.mode == "live" else ""
+        self._fail_streak = 0
+
+        if self._pipeline:
+            # CSI-камера на Raspberry Pi через GStreamer (libcamerasrc)
+            self.cap = cv2.VideoCapture(self._pipeline, cv2.CAP_GSTREAMER)
+        else:
+            self.cap = cv2.VideoCapture(self._src)
+
         if not self.cap.isOpened():
             raise RuntimeError(f"Не удалось открыть источник видео: {self._src}")
+
+        # Для USB-камеры полезно явно запросить разрешение/FPS.
+        if self.mode == "live":
+            width = int(config.get("camera_width", 0) or 0)
+            height = int(config.get("camera_height", 0) or 0)
+            fps = float(config.get("camera_fps", 0) or 0)
+            if width > 0:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            if height > 0:
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if fps > 0:
+                self.cap.set(cv2.CAP_PROP_FPS, fps)
+            logger.info(
+                "Камера открыта: %.0fx%.0f @ %.0f fps (запрошено %dx%d @ %.0f)",
+                self.cap.get(cv2.CAP_PROP_FRAME_WIDTH),
+                self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT),
+                self.cap.get(cv2.CAP_PROP_FPS),
+                width, height, fps,
+            )
+
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 25
+
+    def _reopen(self):
+        """Переоткрытие камеры после сбоя (live-режим)."""
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+        time.sleep(1.0)
+        if self._pipeline:
+            self.cap = cv2.VideoCapture(self._pipeline, cv2.CAP_GSTREAMER)
+        else:
+            self.cap = cv2.VideoCapture(self._src)
+        if self.cap.isOpened():
+            logger.warning("Камера переоткрыта: %s", self._src)
+            return True
+        logger.error("Не удалось переоткрыть камеру: %s", self._src)
+        return False
 
     def read(self):
         """Возвращает (True, frame). При окончании видео в test-режиме — зацикливает."""
-        if not self.cap.isOpened() and self.mode == "live":
-            # переоткрытие "зависшей" камеры (восстановление после сбоя)
-            time.sleep(1.0)
-            self.cap.open(self._src)
-            return (True, self.cap.read()[1]) if self.cap.isOpened() else (False, None)
+        if self.mode == "live" and not self.cap.isOpened():
+            if not self._reopen():
+                return False, None
 
         ok, frame = self.cap.read()
         if not ok:
+            if self.mode == "live":
+                self._fail_streak += 1
+                # 5 неудачных кадров подряд — пробуем переоткрыть камеру
+                if self._fail_streak >= 5:
+                    self._fail_streak = 0
+                    self._reopen()
+                return False, None
             if self.loop:
                 # конец файла -> перемотка в начало
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -386,6 +531,8 @@ class VideoSource:
                     logger.debug("Видео зациклено (начало файла)")
             if not ok:
                 return False, None
+
+        self._fail_streak = 0
 
         # троттлинг под целевой fps (без него демо летит со скоростью декодера)
         self._n += 1
@@ -442,22 +589,35 @@ class URLVideoSource:
 
 
 def draw_frame(frame, batch, count_a, count_b, demand_a, demand_b, state,
-               split_fraction=0.5, phase=None, show_boxes=True):
+               split_fraction=0.5, phase=None, show_boxes=True,
+               split_axis="vertical", reason="", elapsed_ms=0):
     """Отрисовка bounding boxes, счётчиков и служебной панели на кадре.
 
     show_boxes=False — рамки детекций и подписи не рисуются (остаётся панель
     метрик и граница фаз).
+    split_axis="horizontal" рисует горизонтальную границу A (сверху) / B (снизу).
+    reason / elapsed_ms — причина последнего решения и время в текущем
+    состоянии: помогают объяснить поведение на демонстрации.
     """
     canvas = frame.copy()
     h, w = canvas.shape[:2]
+    split_fraction = max(0.0, min(1.0, float(split_fraction)))
 
-    # вертикальная граница фаз
-    mid_x = int(w * split_fraction)
-    cv2.line(canvas, (mid_x, 0), (mid_x, h), (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "PHASE A", (max(mid_x - 80, 6), 24),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "PHASE B", (min(mid_x + 8, w - 120), 24),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+    # граница фаз A/B
+    if (split_axis or "vertical").lower() == "horizontal":
+        mid_y = int(h * split_fraction)
+        cv2.line(canvas, (0, mid_y), (w, mid_y), (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "PHASE A", (6, max(mid_y - 8, 16)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "PHASE B", (6, min(mid_y + 22, h - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+    else:
+        mid_x = int(w * split_fraction)
+        cv2.line(canvas, (mid_x, 0), (mid_x, h), (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "PHASE A", (max(mid_x - 80, 6), 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "PHASE B", (min(mid_x + 8, w - 120), 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
 
     # bounding boxes
     if show_boxes:
@@ -472,12 +632,13 @@ def draw_frame(frame, batch, count_a, count_b, demand_a, demand_b, state,
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
 
     # информационная панель
+    elapsed_s = max(0, int(elapsed_ms)) / 1000.0
     panel_lines = [
         f"State: {state}",
-        f"Phase: {phase if phase else '—'}",
+        f"Phase: {phase if phase else '-'} | next: {reason or '-'}",
         f"PT-A: {demand_a:.1f} pers | queue: {sum(count_a.values())} obj",
         f"PT-B: {demand_b:.1f} pers | queue: {sum(count_b.values())} obj",
-        f"Latency: {batch.t_ms} ms",
+        f"Green/state: {elapsed_s:.1f} s | latency: {batch.t_ms} ms",
         f"Detections: {len(batch.class_ids)}",
     ]
     start_y = 46

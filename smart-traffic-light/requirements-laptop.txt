@@ -5,10 +5,10 @@
 PyYAML>=6.0
 numpy>=1.24
 
-# OpenCV без GUI-окон (для сервера). Если нужен cv2.imshow под Windows —
-# используйте opencv-python (без "-headless"):
-opencv-python-headless>=4.8
-# Windows:  pip install opencv-python
+# OpenCV с GUI: main.py использует cv2.imshow. Для сервера без монитора
+# замените на opencv-python-headless (тогда запускайте webapp.py):
+opencv-python>=4.8
+# opencv-python-headless>=4.8   # альтернатива для headless-сервера
 
 # Полный TensorFlow — даёт TFLite-интерпретатор на x86/ПК:
 tensorflow>=2.14

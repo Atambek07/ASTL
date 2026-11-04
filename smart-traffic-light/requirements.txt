@@ -1,16 +1,24 @@
-# Зависимости «Умного светофора» (MVP v1.0)
-# Этот файл — для RASPBERRY PI (ARM).
-# Для ноутбука используйте requirements-laptop.txt (см. ниже).
+# Зависимости «Умного светофора» (MVP v1.0) — БАЗОВЫЕ.
+# Этот файл подходит и для Raspberry Pi, и для ноутбука.
+#
+# ВАЖНО: рантайм TensorFlow Lite ставится ОТДЕЛЬНО, потому что на разных
+# версиях Raspberry Pi OS доступны разные wheel-пакеты:
+#
+#   pip install tflite-runtime          # лёгкий вариант (рекомендуется)
+#   pip install ai-edge-litert          # если tflite-runtime не ставится
+#   pip install tensorflow              # крайний вариант (тяжёлый)
+#
+# Код detector.py сам выбирает доступный вариант.
 
 PyYAML>=6.0
 numpy>=1.24
 
-# На Raspberry Pi — лёгкий рантайм TFLite (ARM):
-tflite-runtime>=2.14
-
-# OpenCV: если не ставили через apt — поставьте headless-версию:
-# opencv-python-headless>=4.8
-
 # Веб-интерфейс (Flask) — для просмотра/управления в браузере:
 Flask>=3.0
 flask-cors>=5.0
+
+# OpenCV на Raspberry Pi лучше ставить через apt:
+#   sudo apt install -y python3-opencv
+# и создавать venv с --system-site-packages.
+# Если apt-вариант не используется — раскомментируйте строку ниже:
+# opencv-python-headless>=4.8

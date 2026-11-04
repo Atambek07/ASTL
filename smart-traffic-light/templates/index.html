@@ -177,6 +177,7 @@
       <span class="badge">Режим: <span id="h-mode">…</span></span>
       <span class="badge">Состояние: <span id="h-state" style="font-weight:700">…</span></span>
       <span class="badge">Фаза: <span id="h-phase">…</span></span>
+      <span class="badge">Решение: <span id="h-reason">…</span></span>
       <span class="badge">FPS: <span id="h-fps">…</span></span>
       <span class="badge"><span id="h-src-dot" class="lamp-dot" style="background:#94a3b8"></span> <span id="h-src">Проверка…</span></span>
     </div>
@@ -203,7 +204,16 @@
         <div class="control">
           <label>Граница фаз A/B <b id="split-val">50%</b></label>
           <input type="range" id="split" min="5" max="95" value="50">
-          <div class="hint">Сдвиг вертикальной границы между фазами. Полезно, если камера установлена не по центру.</div>
+          <div class="hint">Сдвиг границы между фазами. Полезно, если камера установлена не по центру.</div>
+        </div>
+
+        <div class="control">
+          <label>Ориентация границы фаз</label>
+          <select id="split_axis" style="width:100%;padding:8px;border-radius:8px;background:var(--panel-2);color:var(--text);border:1px solid var(--border)">
+            <option value="vertical">Вертикальная: A слева / B справа</option>
+            <option value="horizontal">Горизонтальная: A сверху / B снизу</option>
+          </select>
+          <div class="hint">Выберите, как камера делит подходы. Для камеры вдоль дороги — горизонтальная.</div>
         </div>
 
         <div class="control">
@@ -228,6 +238,12 @@
             <button class="btn gray" id="stream-stop">Локальная камера</button>
           </div>
           <div class="hint">Вставьте ссылку на онлайн-камеру (HLS/MJPEG/RTSP) — стрим появится в окне выше.</div>
+        </div>
+
+        <div class="control">
+          <label>Сброс алгоритма</label>
+          <button class="btn gray" id="reset-btn" style="width:100%">Сбросить FSM в начальное состояние</button>
+          <div class="hint">Полезно перед демонстрацией: цикл начнётся заново с зелёного фазы A.</div>
         </div>
       </div>
     </div>
@@ -303,7 +319,9 @@
   function saveSetting(key){
     if(setTimer) clearTimeout(setTimer);
     setTimer = setTimeout(() => {
-      const el = $('#'+key);
+      // У ползунка границы id="split", а ключ API — split_fraction.
+      const el = $('#'+(key === 'split_fraction' ? 'split' : key));
+      if(!el) return;
       const body = {};
       if(key==='split_fraction') body[key] = parseInt(el.value)/100;
       else if(key==='rotation') body[key] = parseFloat(el.value);
@@ -319,6 +337,10 @@
     $('#rot-val').textContent = (+e.target.value).toFixed(1) + '°'; saveSetting('rotation');
   });
   document.getElementById('show_boxes').addEventListener('change', () => saveSetting('show_boxes'));
+  document.getElementById('split_axis').addEventListener('change', () => saveSetting('split_axis'));
+  document.getElementById('reset-btn').addEventListener('click', () => {
+    fetch('/api/reset', { method:'POST' }).catch(()=>{});
+  });
 
   // ---------------- internet stream ----------------
   document.getElementById('stream-btn').addEventListener('click', () => {
@@ -344,6 +366,7 @@
       $('#h-mode').textContent = d.mode || '—';
       $('#h-state').textContent = d.state || '—';
       $('#h-phase').textContent = d.phase || '—';
+      $('#h-reason').textContent = d.reason || '—';
       $('#h-fps').textContent = d.fps ?? '—';
       const srcDot = $('#h-src-dot');
       if(d.source_ok){ srcDot.style.background = 'var(--green)'; $('#h-src').textContent = 'онлайн'; }
@@ -367,13 +390,15 @@
       // banner
       const banner = $('#fsm-banner');
       const st = (d.state || '').split('_');
-      banner.textContent = 'Фаза ' + d.phase + ' — ' + st.join(' · ');
+      const secs = ((d.state_elapsed_ms ?? 0) / 1000).toFixed(1);
+      banner.textContent = 'Фаза ' + d.phase + ' — ' + st.join(' · ')
+        + ' · ' + secs + ' c · ' + (d.reason || '—');
       if((d.state||'').includes('GREEN')) { banner.style.background = 'rgba(34,197,94,.18)'; banner.style.color='var(--green)'; }
       else if((d.state||'').includes('AMBER')) { banner.style.background='rgba(234,179,8,.18)'; banner.style.color='var(--yellow)'; }
       else { banner.style.background='rgba(239,68,68,.18)'; banner.style.color='var(--red)'; }
 
       // stats
-      $('#cnt-a').textContent = d.detections ?? 0;
+      $('#cnt-a').textContent = d.queue_a ?? 0;
       $('#demand-a').textContent = d.demand_a ?? 0;
       $('#queue-a').textContent = d.queue_a ?? 0;
       $('#demand-b').textContent = d.demand_b ?? 0;
@@ -389,6 +414,7 @@
           $('#split-val').textContent = el.value + '%'; }
         if(typeof s.rotation === 'number'){ const el=$('#rotation'); el.value = s.rotation;
           $('#rot-val').textContent = (+s.rotation).toFixed(1) + '°'; }
+        if(typeof s.split_axis === 'string'){ $('#split_axis').value = s.split_axis; }
         if(typeof s.show_boxes === 'boolean'){ $('#show_boxes').checked = s.show_boxes; }
       }
     }).catch(()=>{});

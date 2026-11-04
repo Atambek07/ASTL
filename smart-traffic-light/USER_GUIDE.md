@@ -29,12 +29,21 @@ PT_фазы = Σ (count_vehicle_class × occupancy_class) + Σ пешеходо�
 | pedestrian | 1.0 | пешеход |
 | emergency_vehicle | 0.0 | спецтранспорт — событие, приоритет |
 
-**Алгоритм:** конечный автомат (FSM) сравнивает скопления обеих фаз и жадным
-правилом отдаёт зелёный фазе с максимальным приведённым числом людей.
-Экстренный транспорт (класс `emergency_vehicle`) прерывает цикл немедленно.
+**Алгоритм:** адаптивный конечный автомат (FSM) сглаживает спрос EMA,
+соблюдает минимальный/максимальный зелёный, жёлтый и очистку перекрёстка,
+а затем выбирает фазу по PT. Дополнительно работают:
 
-Для стендового MVP кадр делится двумя зонами фаз A/B вертикальной границей
-(`phase_split_fraction`). В боевой версии каждая камера → свой подход 1:1.
+* **gap-out** — на текущей стороне пусто, на другой есть очередь;
+* **demand_switch** — конкурент устойчиво перевешивает по PT;
+* **max_green** — конкурент ждёт слишком долго;
+* **fairness** — защита от «голодания» фазы (`max_red_wait`);
+* **EV** — спецтранспорт подтверждается несколькими кадрами, затем получает
+  приоритет; на текущей стороне он удерживает зелёный не дольше `ev_hold_max`.
+
+Для стендового MVP кадр делится двумя зонами фаз A/B. Ось границы задаётся
+`phase_split_axis` (`vertical` — A слева/B справа, `horizontal` — A сверху/B
+снизу), положение — `phase_split_fraction`, дребезг убирает `phase_deadband`.
+В боевой версии каждая камера → свой подход 1:1.
 
 ---
 
@@ -53,7 +62,7 @@ smart-traffic-light/
 ├── USER_GUIDE.md            # этот документ
 ├── scripts/get_yolov8n_tflite.py
 ├── models/                  # yolov8n_int8.tflite (уже здесь)
-└── test_video.mp4           # тестовое видео (уже здесь, опционально)
+└── test_video.mp4           # тестовое видео (скопируйте отдельно)
 ```
 
 ---
@@ -95,9 +104,9 @@ python -m venv .venv
 Установка пакетов:
 ```bash
 pip install --upgrade pip
-pip install PyYAML numpy opencv-python-headless
-pip install tensorflow          # на ПК проще поставить полный TF (Lite внутри)
-# (медленно? см. раздел 5 «Депенденсы по платформам»)
+pip install -r requirements-laptop.txt
+# requirements-laptop.txt ставит OpenCV с GUI, TensorFlow (TFLite внутри),
+# Flask и базовые зависимости. Для сервера без монитора см. раздел 5.
 ```
 
 Проверка:
@@ -113,12 +122,26 @@ python scripts/get_yolov8n_tflite.py        # скачает готовую мо
 # или:  python scripts/get_yolov8n_tflite.py --weights yolov8n.pt
 ```
 > Без модели программа **не падает** — включится синтетический MockDetector
-> и пойдёт демо-режим (помечается в логе как «demo без ИИ»).
+> и пойдёт демо-режим (помечается в логе как «demo без ИИ»). Принудительно
+> демо-детектор включается через `detector_mode: mock` в `config.yaml`.
 
 ### Шаг 5. Проверьте/положите тестовое видео
 
-В папке уже есть `test_video.mp4` (4-секундная запись с автобусом и пешеходами).
-Можете заменить своим роликом с перекрёстка.
+Файл `test_video.mp4` большой и **не хранится в Git** — скопируйте его
+отдельно или сгенерируйте синтетический ролик:
+
+```bash
+python scripts/make_synthetic_video.py
+# получится test_video_synth.mp4; укажите его в config.yaml:
+# video_path: "./test_video_synth.mp4"
+# detector_mode: mock
+```
+
+> Синтетический ролик — проверка конвейера, а не качества YOLO: нарисованные
+> объекты COCO-модель может не распознать. Для реальной детекции используйте
+> `test_video.mp4` или камеру и `detector_mode: auto`.
+
+Можете заменить его своим роликом с перекрёстка.
 
 Убедитесь, что в `config.yaml`:
 ```yaml
@@ -147,6 +170,10 @@ python main.py --config config.yaml
 
 ## 4. Часть II. Запуск на RASPBERRY PI (полный цикл с реле)
 
+> **Самый подробный вариант — [RASPBERRY_PI_4_DEPLOY.md](RASPBERRY_PI_4_DEPLOY.md):**
+> список покупок, схема проводов, запись SD, автозапуск и сценарий демонстрации.
+> Ниже — краткая версия.
+
 ### Шаг 0. Подготовка SD-карты и ОС
 
 1. Запишите **Raspberry Pi OS (64-bit) Lite** (без рабочего стола) на SD-карту
@@ -168,13 +195,13 @@ sudo apt install -y python3-pip python3-venv git curl
 ### Шаг 2. Установка опенсорсных библиотек (быстрее через apt, чем pip)
 
 ```bash
-sudo apt install -y python3-opencv libatlas-base-dev
+sudo apt install -y python3-opencv libopenblas-dev libgl1
 ```
 
 ### Шаг 3. Установка pigpio (демон GPIO) и запуск
 
 ```bash
-sudo apt install -y pigpio python3-pigpio
+sudo apt install -y pigpio python3-pigpio python3-rpi.gpio
 sudo systemctl enable --now pigpiod
 pigs t            # проверка: должен вывести "1000"
 ```
@@ -195,22 +222,33 @@ cd smart-traffic-light
 
 ### Шаг 5. Виртуальное окружение и зависимости для RPi
 
+Самый простой путь — скрипт установки:
+
 ```bash
 cd ~/smart-traffic-light
-python3 -m venv .venv
+chmod +x scripts/install_raspberry_pi.sh
+./scripts/install_raspberry_pi.sh
+```
+
+Вручную:
+
+```bash
+cd ~/smart-traffic-light
+# --system-site-packages нужен, чтобы venv видел cv2 из apt
+python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install PyYAML numpy
-pip install opencv-python-headless     # если не поставили через apt
-pip install tflite-runtime             # лёгкий рантайм для ARM
-pip install pigpio
-# (requirements.txt тоже подойдёт, но tflite-runtime предпочтительнее полного TF)
+pip install -r requirements.txt
+
+# рантайм TFLite — один из вариантов:
+pip install tflite-runtime || pip install ai-edge-litert
+# если оба не встали: pip install tensorflow
 ```
 
 Проверка:
 ```bash
 python -c "import cv2, numpy, yaml; print('OK', cv2.__version__)"
-python -c "import tflite_runtime.interpreter; print('TFLite OK')"
+python scripts/selftest.py
 ```
 
 ### Шаг 6. Проверьте модель и тестовое видео
@@ -223,10 +261,10 @@ python -c "import tflite_runtime.interpreter; print('TFLite OK')"
 ```bash
 python main.py --config config.yaml
 ```
-GPIO перейдёт в **REAL-режим** (pigpio или RPi.GPIO), но без подключённых
-светодиодов ты увидишь только лог «применяю сигнал». Чтобы проверить реальное
-железо, подключите схему (см. `HARDWARE_WIRING.md`) и используйте
-быстрый тест из раздела 5 этого руководства.
+GPIO перейдёт в **REAL-режим** (pigpio или RPi.GPIO); в логе будет строка
+`GPIO-бэкенд: pigpio` (или `rpi`). Без подключённых светодиодов визуальной
+проверки не будет — чтобы проверить железо, соберите схему (см.
+`HARDWARE_WIRING.md`) и запустите `python scripts/selftest.py --gpio`.
 
 ### Шаг 8. Переключаем в БОЕВОЙ режим (реальная камера)
 
@@ -275,12 +313,13 @@ journalctl -u smarttraffic -f
 
 | Платформа | Быстрый вариант | Рекомендуемый |
 |---|---|---|
-| **Windows ноутбук** | `pip install tensorflow opencv-python-headless PyYAML numpy` | Full TF |
-| **Linux/macOS ноут** | то же | Full TF |
-| **Raspberry Pi (ARM)** | `pip install tflite-runtime opencv-python-headless PyYAML numpy pigpio` | tflite-runtime |
+| **Windows ноутбук** | `pip install -r requirements-laptop.txt` | Full TF + OpenCV GUI |
+| **Linux/macOS ноут** | `pip install -r requirements-laptop.txt` | Full TF + OpenCV GUI |
+| **Raspberry Pi (ARM)** | `pip install -r requirements.txt`, затем `pip install tflite-runtime` | `tflite-runtime` (или `ai-edge-litert`) |
 
-`requirements.txt` в пакете написан под **RPi** (tflite-runtime). На ноутбуке
-можете просто закомментировать строку `tflite-runtime` и добавить `tensorflow`.
+`requirements.txt` содержит только базовые зависимости (PyYAML, numpy, Flask).
+Рантайм TFLite ставится отдельно — `detector.py` сам выбирает
+`tflite-runtime` → `ai-edge-litert` → `tensorflow.lite`.
 
 ---
 
@@ -289,12 +328,16 @@ journalctl -u smarttraffic -f
 - **USB:** `camera_source: 0` — самый простой вариант.
 - **CSI (пи-шлейф):** на Raspberry Pi OS (Bookworm) нужен libcamera:
   ```bash
-  sudo apt install -y libcamera-tools python3-libcamera python3-picamera2
+  sudo apt install -y libcamera-apps python3-libcamera python3-picamera2
   ```
-  В `config.yaml`:
+  В `config.yaml` используется отдельный ключ `camera_pipeline`:
   ```yaml
-  camera_source: "libcamerasrc ! videoconvert ! video/x-raw,width=1280,height=720,framerate=30/1 ! appsink"
+  camera_source: 0
+  camera_pipeline: "libcamerasrc ! video/x-raw,width=1280,height=720,framerate=30/1 ! videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
   ```
+  Проверьте, что OpenCV собран с GStreamer:
+  `python -c "import cv2; print(cv2.getBuildInformation())" | grep -i gstreamer`.
+  Если GStreamer нет — проще использовать USB-камеру.
 
 ---
 
@@ -306,7 +349,7 @@ journalctl -u smarttraffic -f
 пешеход). Для спецтранспорта (`emergency_vehicle`) со стандартной COCO-моделью
 класс не появляется — его надо дообучить (пункт «обучение» в техдокументации).
 
-В Types: `scripts/get_yolov8n_tflite.py` поддерживает и конвертацию из
+Скрипт `scripts/get_yolov8n_tflite.py` поддерживает и конвертацию из
 `.pt`-весов ultralytics: `--weights yolov8n.pt --calib-video sample.mp4`.
 
 ---

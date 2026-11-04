@@ -15,20 +15,33 @@ camera_source: 0                   # камера для live: 0 = /dev/video0 (
                                    # URL gstreamer (см. руководство)
 video_loop: true                   # зацикливать видео при окончании
 target_fps: 15                     # целевой темп обработки (0 = без троттлинга)
+detect_every_n: 1                  # запускать ИИ каждый N-й кадр (2–3 на RPi 4
+                                   # для ускорения; 1 = каждый кадр)
+camera_width: 1280                 # запрошенная ширина камеры (live)
+camera_height: 720                 # запрошенная высота камеры (live)
+camera_fps: 30                     # запрошенный FPS камеры (live)
+# Для CSI-камеры на Raspberry Pi (libcamera + GStreamer) раскомментируйте:
+# camera_pipeline: "libcamerasrc ! video/x-raw,width=1280,height=720,framerate=30/1 ! videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
 
 # ---------- Модель ИИ ----------
 model_path: "./models/yolov8n_int8.tflite"  # TFLite (640x640): yolov8n_int8.tflite
 model_input_size: 640              # размер входа модели (квадрат)
 conf_threshold: 0.35
 iou_threshold: 0.45
+detector_mode: auto                # auto | tflite | mock
+                                   # auto = TFLite, при ошибке — MockDetector
+                                   # mock = сразу синтетический детектор
 allow_mock_fallback: true          # если модель не найдена — запустить
                                    # синтетический детектор (демо без ИИ)
 
 # ---------- Визуализация ----------
 show_video: true                   # показывать окно с кадрами (cv2.imshow)
 window_scale: 1.0                  # масштаб окна (0.7 для слабых экранов)
-phase_split_fraction: 0.5          # вертикальная граница между фазами A/B
-                                   # (0.5 = левая/правая половины кадра)
+phase_split_fraction: 0.5          # граница между фазами A/B (0.5 = половина кадра)
+phase_split_axis: vertical         # vertical = A слева / B справа;
+                                   # horizontal = A сверху / B снизу
+phase_deadband: 0.01               # «мёртвая зона» у границы фаз (доля кадра):
+                                   # объект на самой линии не считается ни за A, ни за B
 camera_rotation_angle: 0.0         # поворот кадра (град.) для компенсации
                                    # наклонной камеры (можно менять в веб-интерфейсе)
 show_boxes: true                   # показывать рамки детекций на видео
@@ -49,12 +62,17 @@ timings:
   max_green: 60000         # максимально-зелёный
   amber: 3000              # жёлтый
   all_red_clearance: 2500  # очистка перекрёстка
+  max_red_wait: 90000      # максимум непрерывного красного (защита от «голодания»)
+  ev_hold_max: 30000       # максимум удержания зелёного под спецтранспортом
 
 # ---------- Пороги принятия решений ----------
 thresholds:
   crowd_delta_ratio: 1.15      # во сколько раз фаза-конкурент должна «перевесить»
   min_waiting_to_switch: 2     # минимум объектов в очереди для переключения
-  ev_confirm_frames: 2         # кадров подтверждения спецтранспорта (резерв)
+  min_pt_to_switch: 2.0        # ...или такой PT (1 автобус = 35 чел — сразу)
+  demand_smoothing: 0.25       # EMA: вес нового кадра (0.25 = плавно)
+  gap_out_enabled: true        # переключать, если на текущей стороне пусто
+  ev_confirm_frames: 3         # кадров подтверждения спецтранспорта
 
 # ---------- GPIO (релейный модуль), нумерация BCM ----------
 # Реле активный LOW: реле срабатывает (замыкает) при LOW на входе IN.
@@ -66,7 +84,7 @@ gpio:
   pin_yellow_b: 24   # жёлтый, фаза B
   pin_green_b: 25    # зелёный, фаза B
   relay_active_low: true   # реле активный LOW (срабатывает при логическом 0)
-  relay: false              # принудительно выделять TTL/реальные реле (без pigpio)
+                           # если реле включаются наоборот — поставьте false
 
 # ---------- Логирование ----------
 logging:

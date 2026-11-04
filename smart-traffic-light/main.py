@@ -58,7 +58,9 @@ def setup_logging(config: dict):
     log_file = log_cfg.get("file", "./logs/app.log")
     if log_file:
         try:
-            os.makedirs(os.path.dirname(log_file), exist_ok=True)
+            log_dir = os.path.dirname(log_file)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
             fh = logging.handlers.RotatingFileHandler(
                 log_file, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
             )
@@ -75,6 +77,14 @@ def setup_logging(config: dict):
 
 def create_detector(config: dict):
     """Создание детектора: TFLite, при неудаче — MockDetector (fallback)."""
+    mode = str(config.get("detector_mode", "auto")).lower()
+    if mode == "mock":
+        logger.warning("detector_mode=mock: синтетический детектор (демо без ИИ)")
+        return MockDetector(config)
+    if mode not in ("auto", "tflite"):
+        logger.warning("Неизвестный detector_mode=%r — использую auto", mode)
+        mode = "auto"
+
     try:
         detector = TFLiteDetector(config)
         logger.info("Детектор: TFLite (YOLOv8n)")
@@ -130,37 +140,62 @@ def main():
     gpio = RelayController(config)
 
     split_fraction = float(config.get("phase_split_fraction", 0.5))
+    split_axis = str(config.get("phase_split_axis", "vertical")).lower()
+    deadband = float(config.get("phase_deadband", 0.01))
+    detect_every_n = max(1, int(config.get("detect_every_n", 1) or 1))
     show_video = bool(config.get("show_video", True)) and not args.no_window
     window_scale = float(config.get("window_scale", 1.0))
     window_name = "Smart Traffic Light — MVP v1.0"
 
     if show_video:
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        try:
+            cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        except Exception as exc:
+            # На Raspberry Pi без монитора/X11 окно открыть нельзя —
+            # автоматически переходим в headless-режим.
+            logger.warning("Окно OpenCV недоступно (%s) — headless-режим", exc)
+            show_video = False
 
     frame_idx = 0
     start_ts = time.monotonic()
+    last_batch = None
 
     try:
         while True:
-            now_ms = int(time.monotonic() * 1000)
             ok, frame = source.read()
             if not ok:
+                if config["mode"] == "live":
+                    # Камера могла моргнуть/переоткрыться — не завершаем
+                    # боевой процесс из-за одного пропущенного кадра.
+                    logger.warning("Кадр с камеры не получен — повтор через 0.5 с")
+                    time.sleep(0.5)
+                    continue
                 logger.warning("Конец источника видео — завершение сеанса")
                 break
 
-            # --- детекция ---
-            batch = detector.infer(frame)
+            # --- детекция (каждый N-й кадр; на RPi 4 это ускоряет цикл) ---
+            frame_idx += 1
+            if frame_idx % detect_every_n == 0 or last_batch is None:
+                batch = detector.infer(frame)
+                last_batch = batch
+            else:
+                batch = last_batch
 
             # --- разделение на фазы A/B и расчёт очередей ---
-            counter_a, counter_b = batch.get_phase_counters(split_fraction)
+            counter_a, counter_b = batch.get_phase_counters(
+                split_fraction, axis=split_axis, deadband=deadband
+            )
 
             # --- решение ---
+            # Время берём непосредственно перед update(): source.read() может
+            # ждать кадр/троттлинг, и старый now_ms «отставал» бы от реальности.
+            now_ms = int(time.monotonic() * 1000)
             result = fsm.update(counter_a, counter_b, now_ms)
             for ev in result["events"]:
-                logger.info("EVENT: %s | PT-A=%.1f PT-B=%.1f | state=%s",
-                            ev, result["demand_a"], result["demand_b"], fsm.state)
+                logger.info("EVENT: %s | PT-A=%.1f PT-B=%.1f | state=%s | reason=%s",
+                            ev, result["demand_a"], result["demand_b"],
+                            fsm.state, result.get("reason"))
             # редкое логирование (не захламлять каждый кадр)
-            frame_idx += 1
 
             # --- управление реле/светофором ---
             gpio.apply_outputs(fsm.outputs)
@@ -172,6 +207,9 @@ def main():
                     counter_a, counter_b,
                     result["demand_a"], result["demand_b"],
                     fsm.state, split_fraction, fsm.current_phase,
+                    split_axis=split_axis,
+                    reason=result.get("reason", ""),
+                    elapsed_ms=result.get("state_elapsed_ms", 0),
                 )
                 if window_scale != 1.0:
                     frame = cv2.resize(

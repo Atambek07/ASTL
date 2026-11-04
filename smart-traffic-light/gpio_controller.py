@@ -39,6 +39,7 @@ class RelayController:
         self._pi = None
         self._GPIO = None
         self._mock_pins = {}
+        self._current = {"A": None, "B": None}  # последнее применённое состояние
         self._init_backend()
 
     # ------------------------------------------------------------------ helpers
@@ -108,6 +109,12 @@ class RelayController:
             logger.error("Неизвестный цвет: %s", color)
             return
         pin = self.pins[phase][color]
+        if pin < 0:
+            logger.error("Для %s/%s не задан GPIO-пин в config.yaml", phase, color)
+            return
+        # Прямой вызов set_color() меняет состояние в обход apply_outputs —
+        # сбрасываем кэш, чтобы следующий apply_outputs применил всё заново.
+        self._current[phase] = None
         level = self._level_to_write(on)
         try:
             if self.backend == "pigpio":
@@ -131,8 +138,14 @@ class RelayController:
             if state not in COLORS:
                 logger.error("Некорректное состояние %s для фазы %s — ставлю RED", state, phase)
                 state = "RED"
+            if self._current.get(phase) == state:
+                continue  # ничего не изменилось — не дёргаем реле каждый кадр
+            # Break-before-make: сначала гасим все три канала, потом включаем
+            # нужный. Так красный и зелёный не пересекаются даже на мгновение.
             for color in COLORS:
-                self.set_color(phase, color, color == state)
+                self.set_color(phase, color, False)
+            self.set_color(phase, state, True)
+            self._current[phase] = state
 
     def all_off(self):
         """Аварийное гашение всех сигналов (безопасное состояние)."""
